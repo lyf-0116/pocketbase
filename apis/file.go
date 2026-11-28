@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/filesystem"
 	"github.com/pocketbase/pocketbase/tools/list"
 	"github.com/pocketbase/pocketbase/tools/router"
+	"github.com/pocketbase/pocketbase/tools/security"
 	"github.com/spf13/cast"
 	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
@@ -65,7 +68,23 @@ func (api *fileApi) fileToken(e *core.RequestEvent) error {
 		return e.UnauthorizedError("Missing auth context.", nil)
 	}
 
-	token, err := e.Auth.NewFileToken()
+	data := struct {
+		Files []string `json:"files" form:"files"`
+	}{}
+	if err := e.BindBody(&data); err != nil {
+		return e.BadRequestError("An error occurred while loading the submitted data.", err)
+	}
+
+	// normalize and validate the explicitly requested files (if any)
+	for i, file := range data.Files {
+		normalized, err := normalizeFileTokenFileRef(e.App, file)
+		if err != nil {
+			return e.BadRequestError("Invalid file token files.", err)
+		}
+		data.Files[i] = normalized
+	}
+
+	token, err := e.Auth.NewFileToken(data.Files...)
 	if err != nil {
 		return e.InternalServerError("Failed to generate file token", err)
 	}
@@ -131,6 +150,14 @@ func (api *fileApi) download(e *core.RequestEvent) error {
 
 		if ok, _ := e.App.CanAccessRecord(record, &requestInfo, record.Collection().ViewRule); !ok {
 			return e.NotFoundError("", errors.New("insufficient permissions to access the file resource"))
+		}
+
+		// if the file token has an explicit files manifest make sure that
+		// the requested file is part of it
+		// (tokens without a manifest are not bound to a particular file
+		// and are allowed for backward compatibility)
+		if authRecord != nil && !isFileAllowedByTokenManifest(token, collection, record, fileField, filename) {
+			return e.NotFoundError("", errors.New("the file token is not authorized to access the requested file"))
 		}
 	}
 
@@ -240,4 +267,57 @@ func (api *fileApi) createThumb(
 	api.thumbGenPending.Forget(thumbPath)
 
 	return res.Err
+}
+
+// normalizeFileTokenFileRef validates the provided "collection/recordId/fieldName/filename"
+// file reference and returns its canonical form with the collection and record
+// identifiers resolved to their ids.
+func normalizeFileTokenFileRef(app core.App, ref string) (string, error) {
+	parts := strings.SplitN(ref, "/", 4)
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+		return "", fmt.Errorf("invalid file reference %q (expects collection/recordId/fieldName/filename)", ref)
+	}
+
+	collection, err := app.FindCachedCollectionByNameOrId(parts[0])
+	if err != nil {
+		return "", fmt.Errorf("invalid file reference %q - failed to fetch collection: %w", ref, err)
+	}
+
+	fileField, ok := collection.Fields.GetByName(parts[2]).(*core.FileField)
+	if !ok {
+		return "", fmt.Errorf("invalid file reference %q - missing or non-file field %q", ref, parts[2])
+	}
+
+	record, err := app.FindRecordById(collection, parts[1])
+	if err != nil {
+		return "", fmt.Errorf("invalid file reference %q - failed to fetch record: %w", ref, err)
+	}
+
+	if filename := parts[3]; !slices.Contains(record.GetStringSlice(fileField.Name), filename) {
+		return "", fmt.Errorf("invalid file reference %q - the record doesn't have file %q", ref, filename)
+	}
+
+	return collection.Id + "/" + record.Id + "/" + fileField.Name + "/" + parts[3], nil
+}
+
+// isFileAllowedByTokenManifest checks whether the requested file is part of
+// the explicit files manifest of the provided file token.
+//
+// Tokens without a files manifest (aka. legacy tokens generated before the
+// manifest support) are allowed to access any file for backward compatibility.
+func isFileAllowedByTokenManifest(token string, collection *core.Collection, record *core.Record, fileField *core.FileField, filename string) bool {
+	// the token is already verified at this point so it is safe to parse it unverified
+	claims, err := security.ParseUnverifiedJWT(token)
+	if err != nil {
+		return false
+	}
+
+	files := cast.ToStringSlice(claims[core.TokenClaimFiles])
+	if len(files) == 0 {
+		return true // no manifest - legacy token
+	}
+
+	ref := collection.Id + "/" + record.Id + "/" + fileField.Name + "/" + filename
+
+	return slices.Contains(files, ref)
 }

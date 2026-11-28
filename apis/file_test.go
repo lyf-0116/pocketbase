@@ -1,18 +1,21 @@
 package apis_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
+	"github.com/pocketbase/pocketbase/tools/security"
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
@@ -81,6 +84,94 @@ func TestFileToken(t *testing.T) {
 				"*":                  0,
 				"OnFileTokenRequest": 1,
 			},
+		},
+		{
+			Name:   "regular user with valid files manifest",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			Headers: map[string]string{
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6IjRxMXhsY2xtZmxva3UzMyIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoiX3BiX3VzZXJzX2F1dGhfIiwiZXhwIjoyNTI0NjA0NDYxLCJyZWZyZXNoYWJsZSI6dHJ1ZX0.ZT3F0Z3iM-xbGgSG3LEKiEzHrPHr8t8IuHLZGGNuxLo",
+				"Content-Type":  "application/json",
+			},
+			Body: strings.NewReader(`{"files":[` +
+				`"demo1/al1h9ijdeojtsjy/file_one/300_Jsjq7RdBgA.png",` +
+				`"_pb_users_auth_/4q1xlclmfloku33/avatar/300_1SEi6Q6U72.png"` +
+				`]}`),
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				var body struct {
+					Token string `json:"token"`
+				}
+				if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+
+				claims, err := security.ParseUnverifiedJWT(body.Token)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// the collection identifiers should be normalized to their ids
+				expectedFiles := []any{
+					"wsmn24bux7wo113/al1h9ijdeojtsjy/file_one/300_Jsjq7RdBgA.png",
+					"_pb_users_auth_/4q1xlclmfloku33/avatar/300_1SEi6Q6U72.png",
+				}
+				files, ok := claims[core.TokenClaimFiles].([]any)
+				if !ok || len(files) != len(expectedFiles) {
+					t.Fatalf("Expected files claim %v, got %#v", expectedFiles, claims[core.TokenClaimFiles])
+				}
+				for i, expected := range expectedFiles {
+					if files[i] != expected {
+						t.Errorf("Expected files claim entry %d to be %v, got %#v", i, expected, files[i])
+					}
+				}
+			},
+			ExpectedStatus: 200,
+			ExpectedContent: []string{
+				`"token":"`,
+			},
+			ExpectedEvents: map[string]int{
+				"*":                  0,
+				"OnFileTokenRequest": 1,
+			},
+		},
+		{
+			Name:   "regular user with malformed files manifest entry",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			Headers: map[string]string{
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6IjRxMXhsY2xtZmxva3UzMyIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoiX3BiX3VzZXJzX2F1dGhfIiwiZXhwIjoyNTI0NjA0NDYxLCJyZWZyZXNoYWJsZSI6dHJ1ZX0.ZT3F0Z3iM-xbGgSG3LEKiEzHrPHr8t8IuHLZGGNuxLo",
+				"Content-Type":  "application/json",
+			},
+			Body:            strings.NewReader(`{"files":["invalid"]}`),
+			ExpectedStatus:  400,
+			ExpectedContent: []string{`"data":{}`},
+			ExpectedEvents:  map[string]int{"*": 0},
+		},
+		{
+			Name:   "regular user with non-file field files manifest entry",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			Headers: map[string]string{
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6IjRxMXhsY2xtZmxva3UzMyIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoiX3BiX3VzZXJzX2F1dGhfIiwiZXhwIjoyNTI0NjA0NDYxLCJyZWZyZXNoYWJsZSI6dHJ1ZX0.ZT3F0Z3iM-xbGgSG3LEKiEzHrPHr8t8IuHLZGGNuxLo",
+				"Content-Type":  "application/json",
+			},
+			Body:            strings.NewReader(`{"files":["demo1/al1h9ijdeojtsjy/text/test"]}`),
+			ExpectedStatus:  400,
+			ExpectedContent: []string{`"data":{}`},
+			ExpectedEvents:  map[string]int{"*": 0},
+		},
+		{
+			Name:   "regular user with missing file files manifest entry",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			Headers: map[string]string{
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6IjRxMXhsY2xtZmxva3UzMyIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoiX3BiX3VzZXJzX2F1dGhfIiwiZXhwIjoyNTI0NjA0NDYxLCJyZWZyZXNoYWJsZSI6dHJ1ZX0.ZT3F0Z3iM-xbGgSG3LEKiEzHrPHr8t8IuHLZGGNuxLo",
+				"Content-Type":  "application/json",
+			},
+			Body:            strings.NewReader(`{"files":["demo1/al1h9ijdeojtsjy/file_one/missing.png"]}`),
+			ExpectedStatus:  400,
+			ExpectedContent: []string{`"data":{}`},
+			ExpectedEvents:  map[string]int{"*": 0},
 		},
 	}
 
@@ -486,6 +577,77 @@ func TestFileDownload(t *testing.T) {
 				"*":                     0,
 				"OnFileDownloadRequest": 1,
 			},
+		},
+		{
+			Name:            "protected file - superuser with file token manifest (listed file)",
+			Method:          http.MethodGet,
+			URL:             "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJwYmNfMzE0MjYzNTgyMyIsImV4cCI6MjUyNDYwNDQ2MCwiZmlsZXMiOlsid3NtbjI0YnV4N3dvMTEzL2FsMWg5aWpkZW9qdHNqeS9maWxlX29uZS8zMDBfSnNqcTdSZEJnQS5wbmciXSwiaWQiOiJzeXdiaGVjbmg0NnJobTAiLCJ0eXBlIjoiZmlsZSJ9.nCR6TY3WiOhuF4ogGeJIuhAVXYLTFNmi2jlPg0r9xm0",
+			ExpectedStatus:  200,
+			ExpectedContent: []string{"PNG"},
+			ExpectedEvents: map[string]int{
+				"*":                     0,
+				"OnFileDownloadRequest": 1,
+			},
+		},
+		{
+			Name:            "protected file - superuser with file token manifest (not listed file)",
+			Method:          http.MethodGet,
+			URL:             "/api/files/demo1/84nmscqy84lsi1t/test_d61b33QdDU.txt?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJwYmNfMzE0MjYzNTgyMyIsImV4cCI6MjUyNDYwNDQ2MCwiZmlsZXMiOlsid3NtbjI0YnV4N3dvMTEzL2FsMWg5aWpkZW9qdHNqeS9maWxlX29uZS8zMDBfSnNqcTdSZEJnQS5wbmciXSwiaWQiOiJzeXdiaGVjbmg0NnJobTAiLCJ0eXBlIjoiZmlsZSJ9.nCR6TY3WiOhuF4ogGeJIuhAVXYLTFNmi2jlPg0r9xm0",
+			ExpectedStatus:  404,
+			ExpectedContent: []string{`"data":{}`},
+			ExpectedEvents:  map[string]int{"*": 0},
+		},
+		{
+			Name:            "protected file - superuser with multi-file token manifest (listed file)",
+			Method:          http.MethodGet,
+			URL:             "/api/files/demo1/84nmscqy84lsi1t/test_d61b33QdDU.txt?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJwYmNfMzE0MjYzNTgyMyIsImV4cCI6MjUyNDYwNDQ2MCwiZmlsZXMiOlsid3NtbjI0YnV4N3dvMTEzL2FsMWg5aWpkZW9qdHNqeS9maWxlX29uZS8zMDBfSnNqcTdSZEJnQS5wbmciLCJ3c21uMjRidXg3d28xMTMvODRubXNjcXk4NGxzaTF0L2ZpbGVfb25lL3Rlc3RfZDYxYjMzUWREVS50eHQiXSwiaWQiOiJzeXdiaGVjbmg0NnJobTAiLCJ0eXBlIjoiZmlsZSJ9.wVetFQ_pH4c8fNp_AcSfoVzdypn11zNMsLTuPTKi9-w",
+			ExpectedStatus:  200,
+			ExpectedContent: []string{"test"},
+			ExpectedEvents: map[string]int{
+				"*":                     0,
+				"OnFileDownloadRequest": 1,
+			},
+		},
+		{
+			Name:   "protected file - auth record with file token manifest (listed file)",
+			Method: http.MethodGet,
+			URL:    "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJfcGJfdXNlcnNfYXV0aF8iLCJleHAiOjI1MjQ2MDQ0NjAsImZpbGVzIjpbIndzbW4yNGJ1eDd3bzExMy9hbDFoOWlqZGVvanRzankvZmlsZV9vbmUvMzAwX0pzanE3UmRCZ0EucG5nIl0sImlkIjoiNHExeGxjbG1mbG9rdTMzIiwidHlwZSI6ImZpbGUifQ.dxHKwI-MlqEl3MPxXeOxOgWTiy09_GFCNg3HfWXxV6U",
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				// mock user view access
+				c, err := app.FindCachedCollectionByNameOrId("demo1")
+				if err != nil {
+					t.Fatalf("Failed to fetch mock collection: %v", err)
+				}
+				c.ViewRule = types.Pointer("@request.auth.verified = false")
+				if err := app.UnsafeWithoutHooks().Save(c); err != nil {
+					t.Fatalf("Failed to update mock collection: %v", err)
+				}
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{"PNG"},
+			ExpectedEvents: map[string]int{
+				"*":                     0,
+				"OnFileDownloadRequest": 1,
+			},
+		},
+		{
+			Name:   "protected file - auth record with file token manifest (not listed file)",
+			Method: http.MethodGet,
+			URL:    "/api/files/demo1/84nmscqy84lsi1t/test_d61b33QdDU.txt?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2xsZWN0aW9uSWQiOiJfcGJfdXNlcnNfYXV0aF8iLCJleHAiOjI1MjQ2MDQ0NjAsImZpbGVzIjpbIndzbW4yNGJ1eDd3bzExMy9hbDFoOWlqZGVvanRzankvZmlsZV9vbmUvMzAwX0pzanE3UmRCZ0EucG5nIl0sImlkIjoiNHExeGxjbG1mbG9rdTMzIiwidHlwZSI6ImZpbGUifQ.dxHKwI-MlqEl3MPxXeOxOgWTiy09_GFCNg3HfWXxV6U",
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				// mock user view access
+				c, err := app.FindCachedCollectionByNameOrId("demo1")
+				if err != nil {
+					t.Fatalf("Failed to fetch mock collection: %v", err)
+				}
+				c.ViewRule = types.Pointer("@request.auth.verified = false")
+				if err := app.UnsafeWithoutHooks().Save(c); err != nil {
+					t.Fatalf("Failed to update mock collection: %v", err)
+				}
+			},
+			ExpectedStatus:  404,
+			ExpectedContent: []string{`"data":{}`},
+			ExpectedEvents:  map[string]int{"*": 0},
 		},
 
 		// rate limit checks

@@ -25,6 +25,7 @@ const (
 	TokenClaimEmail        = "email"
 	TokenClaimNewEmail     = "newEmail"
 	TokenClaimRefreshable  = "refreshable"
+	TokenClaimFiles        = "files"
 )
 
 // Common token related errors
@@ -143,7 +144,14 @@ func (m *Record) NewEmailChangeToken(newEmail string) (string, error) {
 }
 
 // NewFileToken generates and returns a new record private file access token.
-func (m *Record) NewFileToken() (string, error) {
+//
+// The optional files argument limits the token usage only to the specified
+// files in the format "collection/recordId/fieldName/filename".
+//
+// If no files are specified, the generated token is not bound to a
+// particular file and could be used to access any protected file as long
+// as the related record ViewRule is satisfied (aka. the legacy behavior).
+func (m *Record) NewFileToken(files ...string) (string, error) {
 	if !m.Collection().IsAuth() {
 		return "", ErrNotAuthRecord
 	}
@@ -153,12 +161,18 @@ func (m *Record) NewFileToken() (string, error) {
 		return "", ErrMissingSigningKey
 	}
 
+	claims := jwt.MapClaims{
+		TokenClaimType:         TokenTypeFile,
+		TokenClaimId:           m.Id,
+		TokenClaimCollectionId: m.Collection().Id,
+	}
+
+	if len(files) > 0 {
+		claims[TokenClaimFiles] = files
+	}
+
 	return security.NewJWT(
-		jwt.MapClaims{
-			TokenClaimType:         TokenTypeFile,
-			TokenClaimId:           m.Id,
-			TokenClaimCollectionId: m.Collection().Id,
-		},
+		claims,
 		key,
 		m.Collection().FileToken.DurationTime(),
 	)

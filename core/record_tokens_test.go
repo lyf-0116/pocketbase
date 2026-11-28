@@ -115,6 +115,64 @@ func TestNewFileToken(t *testing.T) {
 	}, nil)
 }
 
+func TestNewFileTokenWithFiles(t *testing.T) {
+	t.Parallel()
+
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	user, err := app.FindAuthRecordByEmail("users", "test@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files := []string{
+		"wsmn24bux7wo113/al1h9ijdeojtsjy/file_one/300_Jsjq7RdBgA.png",
+		"wsmn24bux7wo113/84nmscqy84lsi1t/file_one/test_d61b33QdDU.txt",
+	}
+
+	token, err := user.NewFileToken(files...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tokenRecord, err := app.FindAuthRecordByToken(token, core.TokenTypeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokenRecord.Id != user.Id {
+		t.Fatalf("Expected auth record id %q, got %q", user.Id, tokenRecord.Id)
+	}
+
+	claims, err := security.ParseUnverifiedJWT(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawFiles, ok := claims[core.TokenClaimFiles].([]any)
+	if !ok || len(rawFiles) != len(files) {
+		t.Fatalf("Expected %d files claim entries, got %#v", len(files), claims[core.TokenClaimFiles])
+	}
+	for i, f := range files {
+		if rawFiles[i] != f {
+			t.Errorf("Expected files claim entry %d to be %q, got %#v", i, f, rawFiles[i])
+		}
+	}
+
+	// no files - the claim shouldn't be set
+	plainToken, err := user.NewFileToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainClaims, err := security.ParseUnverifiedJWT(plainToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := plainClaims[core.TokenClaimFiles]; ok {
+		t.Fatalf("Expected no files claim, got %#v", v)
+	}
+}
+
 func testRecordToken(
 	t *testing.T,
 	tokenType string,
