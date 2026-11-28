@@ -3,6 +3,7 @@ package apis_test
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 
 func TestBatchRequest(t *testing.T) {
 	t.Parallel()
+
+	var externalCalls atomic.Int32
 
 	formData, mp, err := tests.MockMultipartData(
 		map[string]string{
@@ -570,7 +573,9 @@ func TestBatchRequest(t *testing.T) {
 			},
 			ExpectedStatus: 400,
 			ExpectedContent: []string{
-				`"data":{}`,
+				`"data":{`,
+				`"requests":{`,
+				`"1":{"code":"batch_request_timeout"`,
 			},
 			ExpectedEvents: map[string]int{
 				"*":                        0,
@@ -594,6 +599,97 @@ func TestBatchRequest(t *testing.T) {
 
 				if len(records) != 0 {
 					t.Fatalf("Expected %d batch records to be persisted, got %d", 0, len(records))
+				}
+			},
+		},
+		{
+			Name:   "transaction timeout cancels in-flight request hooks",
+			Method: http.MethodPost,
+			URL:    "/api/batch",
+			Body: strings.NewReader(`{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_timeout_cancel"}}
+				]
+			}`),
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				externalCalls.Store(0)
+				app.Settings().Batch.Timeout = 1
+
+				app.OnRecordCreateRequest("demo2").BindFunc(func(e *core.RecordRequestEvent) error {
+					select {
+					case <-time.After(1500 * time.Millisecond):
+						externalCalls.Add(1)
+						return e.Next()
+					case <-e.Request.Context().Done():
+						return e.Request.Context().Err()
+					}
+				})
+			},
+			Delay:          750 * time.Millisecond,
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"data":{`,
+				`"0":{"code":"batch_request_timeout"`,
+				`"message":"Batch transaction timeout."`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				if total := externalCalls.Load(); total != 0 {
+					t.Fatalf("Expected no external calls after the batch timeout, got %d", total)
+				}
+
+				records, err := app.FindRecordsByFilter("demo2", `title="batch_timeout_cancel"`, "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(records) != 0 {
+					t.Fatalf("Expected no batch records to be persisted, got %d", len(records))
+				}
+			},
+		},
+		{
+			Name:    "client disconnect interrupts in-flight request hooks",
+			Method:  http.MethodPost,
+			URL:     "/api/batch",
+			Timeout: 500 * time.Millisecond,
+			Body: strings.NewReader(`{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_disconnect_cancel"}}
+				]
+			}`),
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				externalCalls.Store(0)
+				app.Settings().Batch.Timeout = 5
+
+				app.OnRecordCreateRequest("demo2").BindFunc(func(e *core.RecordRequestEvent) error {
+					select {
+					case <-time.After(900 * time.Millisecond):
+						externalCalls.Add(1)
+						return e.Next()
+					case <-e.Request.Context().Done():
+						return e.Request.Context().Err()
+					}
+				})
+			},
+			Delay:          600 * time.Millisecond,
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"data":{`,
+				`"0":{"code":"batch_request_interrupted"`,
+				`"message":"Batch request interrupted."`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				if total := externalCalls.Load(); total != 0 {
+					t.Fatalf("Expected no external calls after the client disconnect, got %d", total)
+				}
+
+				records, err := app.FindRecordsByFilter("demo2", `title="batch_disconnect_cancel"`, "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(records) != 0 {
+					t.Fatalf("Expected no batch records to be persisted, got %d", len(records))
 				}
 			},
 		},

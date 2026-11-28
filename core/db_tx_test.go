@@ -246,6 +246,39 @@ func TestTransactionHooksCallsOnSuccess(t *testing.T) {
 	}
 }
 
+func TestTxAppInfoOnCompleteAfterClose(t *testing.T) {
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	var txInfo *core.TxAppInfo
+
+	txErr := errors.New("test_tx_error")
+	app.RunInTransaction(func(txApp core.App) error {
+		txInfo = txApp.TxInfo()
+		return txErr
+	})
+
+	if txInfo == nil {
+		t.Fatal("Expected txInfo to be set")
+	}
+
+	var calls int
+	var receivedErr error
+	txInfo.OnComplete(func(err error) error {
+		calls++
+		receivedErr = err
+		return nil
+	})
+
+	if calls != 1 {
+		t.Fatalf("Expected the late OnComplete callback to be called once, got %d", calls)
+	}
+
+	if !errors.Is(receivedErr, txErr) {
+		t.Fatalf("Expected the late OnComplete callback to receive the transaction error, got %v", receivedErr)
+	}
+}
+
 func TestTransactionFromInnerCreateHook(t *testing.T) {
 	t.Parallel()
 

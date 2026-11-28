@@ -108,6 +108,12 @@ func (app *BaseApp) AuxDeleteWithContext(ctx context.Context, model Model) error
 }
 
 func (app *BaseApp) delete(ctx context.Context, model Model, isForAuxDB bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
 	event := new(ModelEvent)
 	event.App = app
 	event.Type = ModelEventTypeDelete
@@ -263,6 +269,12 @@ func (app *BaseApp) ValidateWithContext(ctx context.Context, model Model) error 
 // -------------------------------------------------------------------
 
 func (app *BaseApp) save(ctx context.Context, model Model, withValidations bool, isForAuxDB bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
 	if model.IsNew() {
 		return app.create(ctx, model, withValidations, isForAuxDB)
 	}

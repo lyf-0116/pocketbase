@@ -74,35 +74,55 @@ type TxAppInfo struct {
 	afterFuncs []func(txErr error) error
 	mu         sync.Mutex
 	isForAuxDB bool
+	txErr      error
+	isClosed   bool
 }
 
 // OnComplete registers the provided callback that will be invoked
 // once the related transaction ends (either completes successfully or rollbacked with an error).
+//
+// If the transaction has already completed, the callback is invoked immediately
+// with the final transaction error.
 //
 // The callback receives the transaction error (if any) as its argument.
 // Any additional errors returned by the OnComplete callbacks will be
 // joined together with txErr when returning the final transaction result.
 func (a *TxAppInfo) OnComplete(fn func(txErr error) error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if a.isClosed {
+		txErr := a.txErr
+		a.mu.Unlock()
+
+		// the transaction has already completed (e.g. as a result of a
+		// late callback registration from an in-flight batched request)
+		// so execute the callback immediately with the final transaction error
+		if err := fn(txErr); err != nil {
+			a.parent.Logger().Warn("failed to execute after transaction callback", "error", err)
+		}
+		return
+	}
 
 	a.afterFuncs = append(a.afterFuncs, fn)
+	a.mu.Unlock()
 }
 
 // note: can be called only once because TxAppInfo is cleared
 func (a *TxAppInfo) runAfterFuncs(txErr error) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.txErr = txErr
+	a.isClosed = true
+
+	afterFuncs := a.afterFuncs
+	a.afterFuncs = nil
+	a.mu.Unlock()
 
 	var errs []error
 
-	for _, call := range a.afterFuncs {
+	for _, call := range afterFuncs {
 		if err := call(txErr); err != nil {
 			errs = append(errs, err)
 		}
 	}
-
-	a.afterFuncs = nil
 
 	if len(errs) > 0 {
 		return fmt.Errorf("transaction afterFunc errors: %w", errors.Join(errs...))

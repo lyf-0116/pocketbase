@@ -2,6 +2,7 @@ package apis
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	validation "github.com/pocketbase/ozzo-validation/v4"
@@ -168,112 +170,173 @@ func batchTransaction(e *core.RequestEvent) error {
 }
 
 type batchProcessor struct {
-	app         core.App
-	baseEvent   *core.RequestEvent
-	infoContext string
-	results     []*BatchRequestResult
-	failedIndex int
-	errCh       chan error
-	stopCh      chan struct{}
+	app          core.App
+	baseEvent    *core.RequestEvent
+	infoContext  string
+	results      []*BatchRequestResult
+	failedIndex  int
+	currentIndex atomic.Int64
 }
+
+const batchInFlightCleanupTimeout = time.Second
+
+var (
+	errBatchTransactionTimeout = errors.New("batch transaction timeout")
+	errBatchRequestInterrupted = errors.New("batch request interrupted")
+)
 
 func (p *batchProcessor) Process(batch []*core.InternalRequest, timeout time.Duration) error {
 	p.results = make([]*BatchRequestResult, 0, len(batch))
 
-	if p.stopCh != nil {
-		close(p.stopCh)
-	}
-	p.stopCh = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancelCause(p.baseEvent.Request.Context())
+	defer cancel(nil)
 
-	if p.errCh != nil {
-		close(p.errCh)
-	}
-	p.errCh = make(chan error, 1)
+	done := make(chan error, 1)
 
 	return p.app.RunInTransaction(func(txApp core.App) error {
-		// used to interupts the recursive processing calls in case of a timeout or connection close
-		defer func() {
-			p.stopCh <- struct{}{}
-		}()
-
 		routine.FireAndForget(func() {
-			err := p.process(txApp, batch, 0)
+			err := routine.SafeWrap(func() error {
+				return p.process(ctx, txApp, batch, 0)
+			})()
 
-			if err != nil {
-				err = validation.Errors{
-					"requests": validation.Errors{
-						strconv.Itoa(p.failedIndex): &BatchResponseError{
-							code:    "batch_request_failed",
-							message: "Batch request failed.",
-							err:     router.ToApiError(err),
-						},
-					},
-				}
-			}
-
-			// note: to avoid copying and due to the process recursion the final results order is reversed
-			if err == nil {
+			switch {
+			case err == nil:
+				// note: to avoid copying and due to the process recursion the final results order is reversed
 				slices.Reverse(p.results)
+			case context.Cause(ctx) != nil:
+				// the request was interrupted by the timeout or the client disconnect;
+				// the main goroutine is already waiting for the in-flight request cleanup
+				err = context.Cause(ctx)
+			default:
+				err = p.requestError(
+					"batch_request_failed",
+					"Batch request failed.",
+					p.failedIndex,
+					err,
+				)
 			}
 
-			p.errCh <- err
+			done <- err
 		})
 
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
 		select {
-		case responseErr := <-p.errCh:
-			return responseErr
-		case <-time.After(timeout):
-			// note: we don't return 408 Reques Timeout error because
-			// some browsers perform automatic retry behind the scenes
-			// which are hard to debug and unnecessary
-			return errors.New("batch transaction timeout")
+		case err := <-done:
+			if err != nil &&
+				p.baseEvent.Request.Context().Err() != nil &&
+				(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return p.requestError(
+					"batch_request_interrupted",
+					"Batch request interrupted.",
+					int(p.currentIndex.Load()),
+					errBatchRequestInterrupted,
+				)
+			}
+
+			return err
+		case <-timer.C:
+			cancel(errBatchTransactionTimeout)
+			p.waitForCleanup(done)
+
+			return p.requestError(
+				"batch_request_timeout",
+				"Batch transaction timeout.",
+				int(p.currentIndex.Load()),
+				errBatchTransactionTimeout,
+			)
 		case <-p.baseEvent.Request.Context().Done():
-			return errors.New("batch request interrupted")
+			cancel(errBatchRequestInterrupted)
+			p.waitForCleanup(done)
+
+			return p.requestError(
+				"batch_request_interrupted",
+				"Batch request interrupted.",
+				int(p.currentIndex.Load()),
+				errBatchRequestInterrupted,
+			)
 		}
 	})
 }
 
-func (p *batchProcessor) process(activeApp core.App, batch []*core.InternalRequest, i int) error {
+// waitForCleanup waits for the in-flight batch request to finish after
+// the batch context has been cancelled, but only for a limited time to
+// prevent a slow request from delaying the response indefinitely.
+func (p *batchProcessor) waitForCleanup(done <-chan error) {
+	timer := time.NewTimer(batchInFlightCleanupTimeout)
+	defer timer.Stop()
+
 	select {
-	case <-p.stopCh:
-		return nil
-	default:
-		if len(batch) == 0 {
-			return nil
-		}
-
-		result, err := processInternalRequest(
-			activeApp,
-			p.baseEvent,
-			batch[0],
-			p.infoContext,
-			func(_ any) error {
-				if len(batch) == 1 {
-					return nil
-				}
-
-				err := p.process(activeApp, batch[1:], i+1)
-
-				// update the failed batch index (if not already)
-				if err != nil && p.failedIndex == 0 {
-					p.failedIndex = i + 1
-				}
-
-				return err
-			},
-		)
-
-		if err != nil {
-			return err
-		}
-
-		p.results = append(p.results, result)
-
-		return nil
+	case <-done:
+	case <-timer.C:
 	}
 }
 
+func (p *batchProcessor) requestError(code, message string, index int, err error) *router.ApiError {
+	if err == nil {
+		err = errors.New(message)
+	}
+
+	return router.NewBadRequestError(message, validation.Errors{
+		"requests": validation.Errors{
+			strconv.Itoa(index): &BatchResponseError{
+				code:    code,
+				message: message,
+				err:     router.ToApiError(err),
+			},
+		},
+	})
+}
+
+func (p *batchProcessor) process(ctx context.Context, activeApp core.App, batch []*core.InternalRequest, i int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if len(batch) == 0 {
+		return nil
+	}
+
+	p.currentIndex.Store(int64(i))
+
+	result, err := processInternalRequest(
+		ctx,
+		activeApp,
+		p.baseEvent,
+		batch[0],
+		p.infoContext,
+		func(_ any) error {
+			if len(batch) == 1 {
+				return nil
+			}
+
+			err := p.process(ctx, activeApp, batch[1:], i+1)
+
+			// update the failed batch index (if not already)
+			if err != nil && p.failedIndex == 0 {
+				p.failedIndex = i + 1
+			}
+
+			return err
+		},
+	)
+
+	if err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	p.results = append(p.results, result)
+
+	return nil
+}
+
 func processInternalRequest(
+	ctx context.Context,
 	activeApp core.App,
 	baseEvent *core.RequestEvent,
 	ir *core.InternalRequest,
@@ -292,7 +355,7 @@ func processInternalRequest(
 		return nil, err
 	}
 
-	r, err := http.NewRequest(strings.ToUpper(ir.Method), ir.URL, buf)
+	r, err := http.NewRequestWithContext(ctx, strings.ToUpper(ir.Method), ir.URL, buf)
 	if err != nil {
 		return nil, err
 	}
@@ -374,6 +437,10 @@ func processInternalRequest(
 	// execute
 	// ---------------------------------------------------------------
 	if err := handle(event); err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
